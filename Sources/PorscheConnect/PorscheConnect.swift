@@ -28,7 +28,7 @@ public enum PorscheConnectError: Error {
 extension OAuthApplication {
   public static let api = OAuthApplication(
     clientId: "XhygisuebbrqQ80byOuU5VncxLIm8E6H",
-    redirectURL: URL(string: "my-porsche-app://auth0/callback")!
+    redirectURL: URL(string: REDIRECT_URI)!
   )
 }
 

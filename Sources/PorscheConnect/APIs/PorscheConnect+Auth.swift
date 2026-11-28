@@ -5,7 +5,10 @@ import SVGKit
 import SwiftSoup
 
 let AUTHORIZATION_SERVER = "identity.porsche.com"
-let REDIRECT_URI = "my-porsche-app://auth0/callback"
+// Porsche removed the my-porsche-app://auth0/callback custom scheme from this client's allowed
+// callbacks in November 2026 (/authorize answers 403 "Callback URL mismatch"). The My Porsche app
+// now uses this app link with the same client ID.
+let REDIRECT_URI = "https://security.porsche.com/auth/en-GB/app/callback"
 let AUDIENCE = "https://api.porsche.com"
 let CLIENT_ID = "XhygisuebbrqQ80byOuU5VncxLIm8E6H"
 let X_CLIENT_ID = "41843fb4-691d-4970-85c7-2673e8ecef40"
@@ -14,6 +17,8 @@ let API_BASE_URL = "https://api.ppa.porsche.com/app"
 let AUTHORIZATION_URL = "https://\(AUTHORIZATION_SERVER)/authorize"
 let TOKEN_URL = "https://\(AUTHORIZATION_SERVER)/oauth/token"
 let TIMEOUT = 90
+let PASSKEY_ENROLLMENT_PATH = "/u/passkey-enrollment"
+let MAX_RESUME_REDIRECTS = 10
 
 let SCOPES = [
     "openid",
@@ -75,13 +80,9 @@ extension PorscheConnect {
             let resumePath = try await loginWithIdentifier(state: captchaSolution.state)
             
             // completed the Identifier First flow, now resume the auth code request
-            let parametersOnResume = try await getAndExtractLocationParameters(
+            let authorizationCode = try await resumeAuthorizationCodeFlow(
                 url: networkRoutes.resumeAuth0URL(resumePath: resumePath)
             )
-            
-            guard let authorizationCode = parametersOnResume.first(where: { $0.name == "code" })?.value else {
-                throw PorscheConnectError.AuthFailure
-            }
             
             AuthLogger.info("Authorization code: \(authorizationCode)")
             
@@ -117,13 +118,9 @@ extension PorscheConnect {
             let resumePath = try await loginWithIdentifier(state: state)
             
             // completed the Identifier First flow, now resume the auth code request
-            let parametersOnResume = try await getAndExtractLocationParameters(
+            let authorizationCode = try await resumeAuthorizationCodeFlow(
                 url: networkRoutes.resumeAuth0URL(resumePath: resumePath)
             )
-            
-            guard let authorizationCode = parametersOnResume.first(where: { $0.name == "code" })?.value else {
-                throw PorscheConnectError.AuthFailure
-            }
             
             AuthLogger.info("Authorization code: \(authorizationCode)")
             
@@ -161,6 +158,124 @@ extension PorscheConnect {
         return queryParameters
     }
     
+    /// Follow the Auth0 redirect chain until the authorization code is returned.
+    ///
+    /// The resume URL no longer redirects straight to the callback: Porsche can interleave an optional
+    /// passkey enrollment screen, so the chain is walked one hop at a time.
+    /// - Parameter url: resume URL returned by the Identifier First flow
+    /// - Returns: authorization code to be exchanged for an access token
+    private func resumeAuthorizationCodeFlow(url: URL) async throws -> String {
+        var currentURL = url
+        
+        for _ in 0..<MAX_RESUME_REDIRECTS {
+            if let code = URLComponents(url: currentURL, resolvingAgainstBaseURL: true)?
+                .queryItems?.first(where: { $0.name == "code" })?.value {
+                return code
+            }
+            
+            let result = try await networkClient.get(
+                String.self,
+                url: currentURL,
+                headers: HEADERS,
+                shouldFollowRedirects: false
+            )
+            
+            switch result.response.statusCode {
+            case 301, 302, 303, 307, 308:
+                guard
+                    let location = result.response.value(forHTTPHeaderField: "Location"),
+                    let nextURL = URL(string: location, relativeTo: currentURL)?.absoluteURL
+                else {
+                    throw PorscheConnectError.AuthFailure
+                }
+                currentURL = nextURL
+                
+            case HttpStatusCode.OK.rawValue where currentURL.path.contains(PASSKEY_ENROLLMENT_PATH):
+                currentURL = try await skipPasskeyEnrollment(url: currentURL, html: result.data)
+                
+            default:
+                AuthLogger.error("Unexpected response \(result.response.statusCode) while resuming authorization.")
+                throw PorscheConnectError.AuthFailure
+            }
+        }
+        
+        AuthLogger.error("Too many redirects while resuming authorization.")
+        throw PorscheConnectError.AuthFailure
+    }
+    
+    /// Decline the optional passkey enrollment screen.
+    /// - Returns: URL at which to continue the auth code request
+    private func skipPasskeyEnrollment(url: URL, html: String?) async throws -> URL {
+        guard
+            let html,
+            let context = extractUniversalLoginContext(html: html),
+            let transaction = context["transaction"] as? [String: Any],
+            let transactionState = transaction["state"] as? String
+        else {
+            throw PorscheConnectError.AuthFailure
+        }
+        
+        var data = [String: String]()
+        if let untrustedData = context["untrustedData"] as? [String: Any],
+           let submittedFormData = untrustedData["submittedFormData"] as? [String: Any] {
+            for (key, value) in submittedFormData {
+                data[key] = "\(value)"
+            }
+        }
+        data["state"] = transactionState
+        data["action"] = "abort-passkey-enrollment"
+        data["acul-sdk"] = "@auth0/auth0-acul-js@1.2.0"
+        
+        AuthLogger.info("Declining passkey enrollment.")
+        
+        let result = try await networkClient.post(
+            String.self,
+            url: url,
+            body: buildPostFormBodyFrom(dictionary: data),
+            headers: HEADERS,
+            contentType: .form,
+            parseResponseBody: false,
+            shouldFollowRedirects: false
+        )
+        
+        guard
+            [302, 303].contains(result.response.statusCode),
+            let location = result.response.value(forHTTPHeaderField: "Location"),
+            let nextURL = URL(string: location, relativeTo: url)?.absoluteURL
+        else {
+            throw PorscheConnectError.AuthFailure
+        }
+        return nextURL
+    }
+    
+    /// Extract the Auth0 universal login context, which the login pages embed as an inline base64 JSON payload.
+    private func extractUniversalLoginContext(html: String) -> [String: Any]? {
+        guard
+            let match = html.range(of: #"atob\("([A-Za-z0-9+/=]+)""#, options: .regularExpression),
+            let payload = html[match].split(separator: "\"").last,
+            let data = Data(base64Encoded: String(payload)),
+            let context = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+        return context
+    }
+    
+    /// Extract the captcha image source (a `data:` URI) from the login page.
+    ///
+    /// Porsche's login pages now carry it in the Auth0 universal login context; the legacy pages used an `img` tag.
+    private func extractCaptchaImageSource(html: String) throws -> String? {
+        if let context = extractUniversalLoginContext(html: html),
+           let screen = context["screen"] as? [String: Any],
+           let captcha = screen["captcha"] as? [String: Any],
+           let image = captcha["image"] as? String {
+            return image
+        }
+        
+        let document = try SwiftSoup.parseBodyFragment(html)
+        return try document.getElementsByAttributeValue("alt", "captcha").first()?.attr("src")
+    }
+    
     /// Log into the Identifier First flow.
     ///
     /// Takes 2 steps:
@@ -195,15 +310,14 @@ extension PorscheConnect {
             guard let data = identifierResult.data else {
                 throw PorscheConnectError.AuthFailure
             }
-            let document = try SwiftSoup.parseBodyFragment(data)
-            let images = try document.getElementsByAttributeValue("alt", "captcha")
             guard
-                let image = images.first(),
-                let encodedCaptchaData = try image.attr("src").split(separator: ",")[1].data(using: .utf8)
+                let imageSource = try extractCaptchaImageSource(html: data),
+                let encodedCaptcha = imageSource.split(separator: ",").last,
+                let captchaData = Data(base64Encoded: String(encodedCaptcha), options: .ignoreUnknownCharacters)
             else {
+                AuthLogger.error("Captcha required but no captcha image was found in the response.")
                 throw PorscheConnectError.AuthFailure
             }
-            let captchaData = Data(base64Encoded: encodedCaptchaData)
             
 #if canImport(SVGKit)
             guard let captchaImage = SVGKImage(data: captchaData)?.uiImage else {
@@ -233,7 +347,8 @@ extension PorscheConnect {
             body: buildPostFormBodyFrom(dictionary: passwordData),
             headers: HEADERS,
             contentType: .form,
-            shouldFollowRedirects: false
+            shouldFollowRedirects: false,
+            failOnErrorStatusCode: false
         )
         
         if let statusCode = HttpStatusCode(rawValue: passwordResult.response.statusCode), statusCode == .OK {
@@ -241,7 +356,8 @@ extension PorscheConnect {
         }
         
         switch passwordResult.response.statusCode {
-        case HttpStatusCode.Unauthorized.rawValue:
+        // A wrong password is answered with 400 (Bad Request).
+        case HttpStatusCode.BadRequest.rawValue, HttpStatusCode.Unauthorized.rawValue:
             throw PorscheConnectError.WrongCredentials
             
         default:
